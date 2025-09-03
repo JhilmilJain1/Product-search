@@ -1,0 +1,43 @@
+# FastAPI and server dependencies
+fastapi
+uvicorn
+python-multipart
+
+# AI/ML dependencies
+torch
+torchvision
+sentence-transformers
+clip
+google-generativeai
+ftfy
+regex
+
+# Vector database and similarity search
+faiss-cpu
+# For GPU support, use: faiss-gpu
+
+# Database
+pymongo
+python-jose[cryptography]
+passlib[bcrypt]
+aiofiles
+
+# Image processing
+Pillow
+
+# Data processing
+numpy
+pandas
+
+# Utilities
+requests
+python-dotenv
+pydantic
+
+# Template rendering
+Jinja2
+
+# Development and testing
+pytest
+black
+flake8

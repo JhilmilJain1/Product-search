@@ -1,0 +1,942 @@
+from fastapi import FastAPI, File, UploadFile, HTTPException, Request, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, Response
+from pydantic import BaseModel
+import numpy as np
+import faiss
+import pickle
+import google.generativeai as genai
+from sentence_transformers import SentenceTransformer
+import torch
+from PIL import Image
+import io
+import base64
+from pymongo import MongoClient
+from bson import ObjectId
+import json
+import os
+import shutil
+from pathlib import Path
+import uuid
+from typing import List, Dict, Optional
+import logging
+from datetime import datetime
+from clip import clip
+from clip.model import convert_weights
+import re
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="E-commerce AI Chatbot", version="1.0.0")
+
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Configuration
+MONGO_URI = "mongodb://localhost:27017/"
+DB_NAME = "ecommerce_chatbot"
+COLLECTION_NAME = "products"
+UPLOAD_FOLDER = "static/images/uploaded"
+PRODUCT_IMAGE_FOLDER = "images"  # Changed from "static/images/products"
+GEMINI_API_KEY = os.getenv("GOOGLE_API_KEY", "your_gemini_api_key_here")
+
+# Configure Gemini API if key is available
+if GEMINI_API_KEY and GEMINI_API_KEY != "your_gemini_api_key_here":
+    try:
+        genai.configure(api_key=GEMINI_API_KEY)
+        logger.info("✅ Gemini API configured successfully")
+    except Exception as e:
+        logger.warning(f"⚠️ Could not configure Gemini API: {e}")
+else:
+    logger.info("ℹ️ Gemini API key not provided - using fallback responses")
+
+# Create necessary directories
+os.makedirs("static", exist_ok=True)
+os.makedirs("templates", exist_ok=True)
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+os.makedirs(PRODUCT_IMAGE_FOLDER, exist_ok=True)
+
+# Mount static files
+app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/images", StaticFiles(directory="images"), name="images")
+
+# Configure templates
+templates = Jinja2Templates(directory="templates")
+
+# Initialize AI models
+print("Loading AI models...")
+sentence_model = SentenceTransformer('all-MiniLM-L6-v2')
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"Using device: {device}")
+
+# Load CLIP model
+try:
+    clip_model, clip_preprocess = clip.load("ViT-B/32", device=device)
+    clip_model.eval()
+    convert_weights(clip_model)
+    USE_CLIP = True
+except Exception as e:
+    print(f"Warning: Could not load CLIP model: {e}")
+    USE_CLIP = False
+
+# Database connection
+try:
+    client = MongoClient(MONGO_URI)
+    db = client[DB_NAME]
+    products_collection = db[COLLECTION_NAME]
+    print("✅ Connected to MongoDB")
+except Exception as e:
+    print(f"❌ Error connecting to MongoDB: {e}")
+    products_collection = None
+
+# Load FAISS indexes and product IDs
+try:
+    text_index = faiss.read_index("text_index.faiss")
+    image_index = faiss.read_index("image_index.faiss")
+    with open("product_ids.pkl", "rb") as f:
+        product_ids = pickle.load(f)
+    print(f"✅ Loaded FAISS indexes with {len(product_ids)} products")
+except Exception as e:
+    print(f"❌ Error loading FAISS indexes: {e}")
+    text_index = None
+    image_index = None
+    product_ids = []
+
+# Pydantic models
+class ChatRequest(BaseModel):
+    message: str
+    
+class ChatResponse(BaseModel):
+    response: str
+    products: List[Dict] = []
+    
+class Product(BaseModel):
+    name: str
+    category: str
+    description: str
+    price: float
+    image_url: str
+    availability: bool = True
+
+class EcommerceBot:
+    def __init__(self):
+        self.store_info = {
+            "location": "123 Fashion Street, New York, NY 10001",
+            "return_policy": "30-day return policy for unworn items with tags",
+            "shipping": "Free shipping on orders over $50",
+            "contact": "support@fashionstore.com or 1-800-FASHION",
+            "hours": "Mon-Sat: 9AM-9PM, Sun: 11AM-7PM"
+        }
+        self.last_detected_category = None  # Track the last detected category from image upload
+        
+        # Define jewelry categories and their variations
+        self.jewelry_categories = {
+            'necklace': ['necklace', 'necklaces', 'pendant', 'pendants', 'chain', 'chains', 'choker', 'chokers'],
+            'ring': ['ring', 'rings', 'band', 'bands', 'wedding ring', 'engagement ring'],
+            'earring': ['earring', 'earrings', 'ear', 'stud', 'studs', 'hoop', 'hoops', 'drop earring', 'dangle'],
+            'bracelet': ['bracelet', 'bracelets', 'bangle', 'bangles', 'wrist', 'cuff', 'cuffs'],
+            'watch': ['watch', 'watches', 'timepiece', 'wristwatch'],
+            'brooch': ['brooch', 'brooches', 'pin', 'pins'],
+            'anklet': ['anklet', 'anklets', 'ankle chain'],
+            'set': ['set', 'sets', 'jewelry set', 'matching set']
+        }
+        
+        self.load_indexes()
+    
+    def extract_category_from_text(self, text: str) -> Optional[str]:
+        """Extract jewelry category from text input"""
+        text_lower = text.lower()
+        
+        for category, variations in self.jewelry_categories.items():
+            for variation in variations:
+                if variation in text_lower:
+                    return category
+        
+        return None
+    
+    def load_indexes(self):
+        """Load FAISS indexes if they exist"""
+        global text_index, image_index, product_ids
+        try:
+            if os.path.exists("text_index.faiss"):
+                text_index = faiss.read_index("text_index.faiss")
+                logger.info("Text index loaded successfully")
+            else:
+                # Initialize empty index with correct dimension
+                text_index = faiss.IndexFlatIP(384)  # all-MiniLM-L6-v2 dimension
+            
+            if os.path.exists("image_index.faiss"):
+                image_index = faiss.read_index("image_index.faiss")
+                logger.info("Image index loaded successfully")
+            else:
+                # Initialize empty index with correct dimension
+                image_index = faiss.IndexFlatIP(512)  # CLIP ViT-B/32 dimension
+            
+            if os.path.exists("product_ids.pkl"):
+                with open("product_ids.pkl", "rb") as f:
+                    product_ids = pickle.load(f)
+                logger.info(f"Product IDs loaded: {len(product_ids)} products")
+            else:
+                product_ids = []
+                
+        except Exception as e:
+            logger.error(f"Error loading indexes: {e}")
+            # Initialize empty indexes
+            text_index = faiss.IndexFlatIP(384)
+            image_index = faiss.IndexFlatIP(512)
+            product_ids = []
+    
+    def save_indexes(self):
+        """Save FAISS indexes"""
+        try:
+            if text_index is not None:
+                faiss.write_index(text_index, "text_index.faiss")
+            if image_index is not None:
+                faiss.write_index(image_index, "image_index.faiss")
+            with open("product_ids.pkl", "wb") as f:
+                pickle.dump(product_ids, f)
+            logger.info("Indexes saved successfully")
+        except Exception as e:
+            logger.error(f"Error saving indexes: {e}")
+    
+    def generate_text_embedding(self, text: str) -> np.ndarray:
+        """Generate text embedding using SentenceTransformer"""
+        embedding = sentence_model.encode([text])[0]
+        # Normalize for cosine similarity
+        embedding = embedding / np.linalg.norm(embedding)
+        return embedding
+    
+    def generate_image_embedding(self, image: Image.Image) -> np.ndarray:
+        """Generate image embedding using CLIP or fallback"""
+        if clip_model is None or clip_preprocess is None:
+            # Fallback to random embedding if CLIP not available
+            return np.random.random(512).astype('float32')
+        
+        try:
+            image_tensor = clip_preprocess(image).unsqueeze(0).to(device)
+            with torch.no_grad():
+                image_features = clip_model.encode_image(image_tensor)
+                # Normalize the features
+                image_features /= image_features.norm(dim=-1, keepdim=True)
+                return image_features.cpu().numpy()[0]
+        except Exception as e:
+            logger.error(f"Error generating image embedding: {e}")
+            return np.zeros(512)  # Return zero vector as fallback
+    
+    def add_product_to_index(self, product_data: Dict):
+        """Add product to FAISS indexes"""
+        global text_index, image_index, product_ids
+        
+        try:
+            # Generate text embedding
+            text_to_embed = f"{product_data['name']} {product_data['category']} {product_data['description']}"
+            text_embedding = self.generate_text_embedding(text_to_embed)
+            
+            # Initialize text index if needed
+            if text_index is None:
+                text_index = faiss.IndexFlatIP(text_embedding.shape[0])
+            
+            text_index.add(np.array([text_embedding]).astype('float32'))
+            
+            # Generate image embedding from image_url if available
+            if 'image_url' in product_data and product_data['image_url']:
+                try:
+                    # Check if it's a local file path
+                    if os.path.exists(product_data['image_url']):
+                        image = Image.open(product_data['image_url']).convert('RGB')
+                    # Or if it's in the images folder
+                    elif os.path.exists(os.path.join('images', os.path.basename(product_data['image_url']))):
+                        image = Image.open(os.path.join('images', os.path.basename(product_data['image_url']))).convert('RGB')
+                    else:
+                        # Try to find the image in common locations
+                        possible_paths = [
+                            product_data['image_url'],
+                            os.path.join('static', 'images', 'products', os.path.basename(product_data['image_url'])),
+                            os.path.join('images', os.path.basename(product_data['image_url']))
+                        ]
+                        
+                        for path in possible_paths:
+                            if os.path.exists(path):
+                                image = Image.open(path).convert('RGB')
+                                break
+                        else:
+                            logger.warning(f"Could not find image at {product_data['image_url']}")
+                            image = None
+                    
+                    if image is not None:
+                        image_embedding = self.generate_image_embedding(image)
+                        
+                        if image_index is None:
+                            image_index = faiss.IndexFlatIP(image_embedding.shape[0])
+                        
+                        image_index.add(np.array([image_embedding]).astype('float32'))
+                        logger.info(f"Added image embedding for {product_data['name']}")
+                except Exception as img_error:
+                    logger.error(f"Error processing image for {product_data['name']}: {img_error}")
+            elif 'image_embedding' in product_data:
+                image_embedding = np.array(product_data['image_embedding']).astype('float32')
+                if image_index is None:
+                    image_index = faiss.IndexFlatIP(image_embedding.shape[0])
+                image_index.add(np.array([image_embedding]))
+            
+            product_ids.append(str(product_data['_id']))
+            self.save_indexes()
+            
+        except Exception as e:
+            logger.error(f"Error adding product to index: {e}")
+    
+    def search_products_by_text(self, query: str, k: int = 5, category_filter: str = None) -> List[Dict]:
+        """Search products using text similarity with optional category filter"""
+        if text_index is None or len(product_ids) == 0:
+            return []
+        
+        try:
+            query_embedding = self.generate_text_embedding(query)
+            # Search for more items initially if we need to filter by category
+            search_k = k * 3 if category_filter else k
+            scores, indices = text_index.search(
+                np.array([query_embedding]).astype('float32'), min(search_k, len(product_ids))
+            )
+            
+            results = []
+            for score, idx in zip(scores[0], indices[0]):
+                if idx < len(product_ids):
+                    product_id = product_ids[idx]
+                    if products_collection is not None:
+                        product = products_collection.find_one({"_id": ObjectId(product_id)})
+                        if product:
+                            # Apply category filter if specified
+                            if category_filter:
+                                product_category = product.get('category', '').lower()
+                                # More flexible matching - check if category is contained in product category
+                                if not any(cat_word in product_category for cat_word in category_filter.split()):
+                                    continue
+                            
+                            product['_id'] = str(product['_id'])
+                            product['similarity_score'] = float(score)
+                            results.append(product)
+                            
+                            # Stop if we've found enough results
+                            if len(results) >= k:
+                                break
+            
+            return results
+        except Exception as e:
+            logger.error(f"Error searching products by text: {e}")
+            return []
+    
+    def search_products_by_image(self, image: Image.Image, k: int = 5, category: str = None, auto_detect_category: bool = True) -> List[Dict]:
+        """Search products using image similarity with optional category filter and auto-detection"""
+        if image_index is None or len(product_ids) == 0:
+            return []
+        
+        try:
+            image_embedding = self.generate_image_embedding(image)
+            # Search for more items initially to have better chance of finding enough in the same category
+            initial_search_k = k * 5  # Search for more items initially
+            scores, indices = image_index.search(
+                np.array([image_embedding]).astype('float32'), min(initial_search_k, len(product_ids))
+            )
+            
+            # Get initial results to detect category if not specified
+            initial_results = []
+            for score, idx in zip(scores[0], indices[0]):
+                if idx < len(product_ids):
+                    product_id = product_ids[idx]
+                    if products_collection is not None:
+                        product = products_collection.find_one({"_id": ObjectId(product_id)})
+                        if product and score > 0.7:  # Increased similarity threshold for better matching
+                            product['_id'] = str(product['_id'])
+                            product['similarity_score'] = float(score)
+                            initial_results.append(product)
+            
+            # Auto-detect category from top matches if not specified
+            if category is None and auto_detect_category and initial_results:
+                # Get the category of the best match (most similar item)
+                best_match_category = initial_results[0].get('category', '').lower()
+                
+                # Verify this category by checking if multiple top results share the same category
+                category_counts = {}
+                for result in initial_results[:3]:  # Check top 3 matches
+                    result_category = result.get('category', '').lower()
+                    if result_category:
+                        category_counts[result_category] = category_counts.get(result_category, 0) + 1
+                
+                # If the majority of top matches are from the same category, use it as filter
+                if category_counts and max(category_counts.values()) >= 2:
+                    category = max(category_counts.keys(), key=category_counts.get)
+                    logger.info(f"Auto-detected category from image: {category}")
+            
+            # Now filter results by detected or specified category
+            results = []
+            for result in initial_results:
+                # If category is specified/detected and product doesn't match, skip it
+                if category:
+                    product_category = result.get('category', '').lower()
+                    # More flexible matching - check if category is contained in product category
+                    if not any(cat_word in product_category for cat_word in category.split()):
+                        continue
+                
+                results.append(result)
+                
+                # Stop if we've found enough results
+                if len(results) >= k:
+                    break
+            
+            return results
+        except Exception as e:
+            logger.error(f"Error searching products by image: {e}")
+            return []
+    
+    def handle_price_query(self, message: str) -> str:
+        """Handle price-related queries by searching products with category filtering"""
+        message_lower = message.lower()
+        
+        # Extract potential product name or search terms
+        price_keywords = ['price', 'cost', 'how much', 'expensive', 'cheap', 'affordable']
+        
+        # Extract category from the message
+        detected_category = self.extract_category_from_text(message_lower)
+        
+        # Remove price keywords to get the product search terms
+        search_terms = message_lower
+        for keyword in price_keywords:
+            search_terms = search_terms.replace(keyword, '').strip()
+        
+        # Clean up common words
+        common_words = ['of', 'the', 'this', 'that', 'is', 'are', 'what', 'whats', "what's", 'tell', 'me', 'a', 'an']
+        for word in common_words:
+            search_terms = ' '.join([t for t in search_terms.split() if t != word])
+        
+        if not search_terms.strip():
+            if detected_category:
+                search_terms = detected_category  # If only category is mentioned, search within that category
+            else:
+                return "Could you please specify which product or category you'd like to know the price for? For example, 'What's the price of gold necklaces?'"
+        
+        # Search for products based on the query with category filter
+        products = self.search_products_by_text(search_terms, k=5, category_filter=detected_category)
+        
+        if products:
+            if detected_category:
+                # Filter products to only include those in the detected category
+                filtered_products = [p for p in products if detected_category in p.get('category', '').lower()]
+                if not filtered_products and products:  # If no products in category but we have results
+                    return f"I found products, but none in the {detected_category} category. Would you like to see similar products?"
+                products = filtered_products or products  # Fall back to all products if none in category
+            
+            if len(products) == 1:
+                product = products[0]
+                return f"The price of the {product['name']} is ${product['price']:.2f}."
+            else:
+                # Group products by category if no specific category was mentioned
+                if not detected_category and len(set(p['category'].lower() for p in products)) > 1:
+                    response = f"I found several products. Here are their prices by category:\n"
+                    categories = {}
+                    for product in products:
+                        cat = product['category'].lower()
+                        if cat not in categories:
+                            categories[cat] = []
+                        categories[cat].append(product)
+                    
+                    for cat, cat_products in categories.items():
+                        response += f"\n{cat.title()}s:\n"
+                        for product in cat_products:
+                            response += f"- {product['name']}: ${product['price']:.2f}\n"
+                    return response
+                else:
+                    # Multiple products found in same category, show options
+                    response = f"I found {len(products)} {detected_category}s. Here are their prices:\n" if detected_category else "I found several products. Here are their prices:\n"
+                    for i, product in enumerate(products, 1):
+                        response += f"{i}. {product['name']} - ${product['price']:.2f}\n"
+                    return response
+        else:
+            if detected_category:
+                return f"I couldn't find any {detected_category}s matching your search. Would you like to browse other {detected_category}s or try a different search term?"
+            return f"I couldn't find any products matching '{search_terms}'. Could you please be more specific or browse our products to see prices?"
+
+    def handle_general_query(self, message: str) -> str:
+        """Handle general chatbot queries with fallback logic"""
+        # Check for store-specific queries
+        message_lower = message.lower()
+        
+        if any(word in message_lower for word in ['hello', 'hi', 'hey', 'good morning', 'good afternoon']):
+            return "Hello! Welcome to our fashion store! I can help you find products, answer questions about our store, or assist with any shopping needs. How can I help you today?"
+        
+        if 'location' in message_lower or 'address' in message_lower:
+            return f"We're located at: {self.store_info['location']}"
+        
+        if 'return' in message_lower and 'policy' in message_lower:
+            return f"Our return policy: {self.store_info['return_policy']}"
+        
+        if 'shipping' in message_lower:
+            return f"Shipping info: {self.store_info['shipping']}"
+        
+        if 'contact' in message_lower or 'phone' in message_lower or 'email' in message_lower:
+            return f"Contact us: {self.store_info['contact']}"
+        
+        if 'hours' in message_lower or 'open' in message_lower:
+            return f"Store hours: {self.store_info['hours']}"
+        
+        # Check for price-related queries
+        if any(word in message_lower for word in ['price', 'cost', 'how much', 'expensive', 'cheap', 'affordable']):
+            return self.handle_price_query(message)
+        
+        # Check for availability queries
+        if any(word in message_lower for word in ['available', 'availability', 'in stock', 'stock']):
+            return self.handle_availability_query(message)
+        
+        # Use Gemini for general queries only if API key is configured
+        try:
+            if GEMINI_API_KEY and GEMINI_API_KEY != "your_gemini_api_key_here":
+                genai.configure(api_key=GEMINI_API_KEY)
+                model = genai.GenerativeModel('gemini-pro')
+                prompt = f"""You are a helpful customer service assistant for a fashion e-commerce store. 
+                Respond to this customer query in a friendly, helpful manner: {message}
+                
+                Keep responses concise and relevant to fashion/shopping context."""
+                
+                response = model.generate_content(prompt)
+                return response.text
+            else:
+                # Fallback response when Gemini API is not configured
+                return self.handle_fallback_response(message)
+        except Exception as e:
+            logger.error(f"Error with Gemini API: {e}")
+            return self.handle_fallback_response(message)
+    
+    def handle_availability_query(self, message: str) -> str:
+        """Handle availability-related queries"""
+        message_lower = message.lower()
+        
+        # Extract product search terms
+        availability_keywords = ['available', 'availability', 'in stock', 'stock']
+        search_terms = message_lower
+        for keyword in availability_keywords:
+            search_terms = search_terms.replace(keyword, '').strip()
+        
+        # Clean up common words
+        common_words = ['of', 'the', 'this', 'that', 'is', 'are', 'what', 'whats', "what's", 'tell', 'me']
+        for word in common_words:
+            search_terms = search_terms.replace(f' {word} ', ' ').strip()
+        
+        if not search_terms:
+            return "Which product would you like to check availability for? Please specify the product name."
+        
+        # Search for products
+        products = self.search_products_by_text(search_terms, k=3)
+        
+        if products:
+            if len(products) == 1:
+                product = products[0]
+                availability = "in stock" if product.get('availability', True) else "out of stock"
+                return f"The {product['name']} is currently {availability}."
+            else:
+                response = "Here's the availability for the products I found:\n"
+                for i, product in enumerate(products, 1):
+                    availability = "in stock" if product.get('availability', True) else "out of stock"
+                    response += f"{i}. {product['name']} - {availability}\n"
+                return response
+        else:
+            return f"I couldn't find any products matching '{search_terms}'. Could you please be more specific?"
+    
+    def handle_fallback_response(self, message: str) -> str:
+        """Handle queries when Gemini API is not available"""
+        message_lower = message.lower()
+        
+        # Common shopping-related responses
+        if any(word in message_lower for word in ['help', 'assist', 'support']):
+            return "I'm here to help! I can help you find products, check prices, availability, and provide store information. What would you like to know?"
+        
+        if any(word in message_lower for word in ['thank', 'thanks']):
+            return "You're welcome! Is there anything else I can help you with today?"
+        
+        if any(word in message_lower for word in ['buy', 'purchase', 'order']):
+            return "Great! To complete your purchase, please add the items you're interested in to your cart and proceed to checkout. If you need help finding specific products, just let me know!"
+        
+        if any(word in message_lower for word in ['recommend', 'suggest', 'best']):
+            return "I'd be happy to help you find the perfect product! Could you tell me what type of jewelry you're looking for? For example, necklaces, rings, earrings, or bracelets?"
+        
+        # Default response
+        return "I'm here to help with your shopping needs! I can help you find products, check prices and availability, or provide store information. What would you like to know?"
+    
+    def process_chat_message(self, message: str) -> ChatResponse:
+        """Process chat message and return appropriate response with category filtering"""
+        message_lower = message.lower()
+        
+        # Check if it's a price query
+        price_keywords = ['price', 'cost', 'how much', 'expensive', 'cheap', 'affordable']
+        is_price_query = any(keyword in message_lower for keyword in price_keywords)
+        
+        # If it's a price query and we have a last detected category, use that
+        if is_price_query and self.last_detected_category and not any(cat in message_lower for cat in self.jewelry_categories.keys()):
+            message_lower = f"{message_lower} {self.last_detected_category}"
+        
+        # Check if it's a product search query
+        product_keywords = ['show', 'find', 'search', 'looking for', 'necklace', 'ring', 'earring', 
+                          'bracelet', 'gold', 'silver', 'diamond', 'jewelry', 'product', 'similar']
+        
+        if any(keyword in message_lower for keyword in product_keywords) or is_price_query:
+            # Extract category from the message
+            detected_category = self.extract_category_from_text(message_lower)
+            
+            # If no category in message but we have a last detected category, use that
+            if not detected_category and self.last_detected_category and is_price_query:
+                detected_category = self.last_detected_category
+            
+            # Search for products with category filter
+            products = self.search_products_by_text(message, k=6, category_filter=detected_category)
+            
+            if products:
+                if detected_category:
+                    # Filter products to only include those in the detected category
+                    filtered_products = [p for p in products if detected_category in p.get('category', '').lower()]
+                    if filtered_products:  # Only use filtered products if we found matches
+                        products = filtered_products
+                    
+                    if is_price_query:
+                        if len(products) == 1:
+                            product = products[0]
+                            return ChatResponse(
+                                response=f"The price of the {product['name']} is ${product['price']:.2f}.",
+                                products=products
+                            )
+                        else:
+                            response = f"I found {len(products)} {detected_category}s. Here are their prices:\n"
+                            for i, product in enumerate(products, 1):
+                                response += f"{i}. {product['name']} - ${product['price']:.2f}\n"
+                            return ChatResponse(response=response, products=products)
+                    
+                    response = f"I found {len(products)} {detected_category}s matching your search:"
+                else:
+                    response = f"I found {len(products)} products matching your search:"
+                return ChatResponse(response=response, products=products)
+            else:
+                if detected_category:
+                    response = f"I couldn't find any {detected_category}s matching your search. Would you like to browse other {detected_category}s or try a different search term?"
+                else:
+                    response = "I couldn't find any products matching your search. Would you like to browse our featured items or try a different search term?"
+                return ChatResponse(response=response, products=[])
+        
+        # Handle general queries
+        response = self.handle_general_query(message)
+        return ChatResponse(response=response, products=[])
+
+# Initialize bot
+bot = EcommerceBot()
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize the application"""
+    logger.info("Starting E-commerce AI Chatbot...")
+    
+    # Create necessary directories
+    os.makedirs("data", exist_ok=True)
+    
+    # Create indexes if collection exists and has data
+    try:
+        if products_collection is not None and products_collection.count_documents({}) > 0:
+            logger.info("Products found in database. Building indexes...")
+    except Exception as e:
+        logger.error(f"Error checking database: {e}")
+
+@app.get("/", response_class=HTMLResponse)
+async def root(request: Request):
+    """Serve the chatbot interface"""
+    return templates.TemplateResponse("chatbot.html", {"request": request})
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest):
+    """Handle text-only chat messages"""
+    try:
+        response = bot.process_chat_message(request.message)
+        return response
+    except Exception as e:
+        logger.error(f"Error in chat endpoint: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+@app.post("/upload")
+async def upload_image(file: UploadFile = File(...), query: str = ""):
+    """Handle image upload with optional text query and automatic category detection"""
+    try:
+        # Validate file type
+        if not file.content_type.startswith('image/'):
+            raise HTTPException(status_code=400, detail="File must be an image")
+        
+        # Read and process image
+        image_data = await file.read()
+        image = Image.open(io.BytesIO(image_data)).convert('RGB')
+        
+        # Save uploaded image for debugging (optional)
+        os.makedirs("static/images/uploaded", exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        filename = f"uploaded_{timestamp}.jpg"
+        image_path = f"static/images/uploaded/{filename}"
+        image.save(image_path)
+        
+        # Extract category from query if provided
+        detected_category = None
+        if query:
+            detected_category = bot.extract_category_from_text(query)
+            logger.info(f"Detected category from query '{query}': {detected_category}")
+        
+        # Check if we have any products in the database
+        product_count = 0
+        if products_collection is not None:
+            product_count = products_collection.count_documents({})
+        
+        # Log information about the search
+        logger.info(f"Searching for similar products. Database has {product_count} products. FAISS index has {len(product_ids)} products.")
+        
+        # If we have no products, return a helpful message
+        if product_count == 0 or len(product_ids) == 0:
+            return {
+                "response": "Our product database is currently empty. Please add some products first.",
+                "products": [],
+                "query": query
+            }
+        
+        # Search for similar products with category detection
+        # Auto-detect category from image unless explicitly specified in query
+        auto_detect = detected_category is None
+        products = bot.search_products_by_image(image, k=5, category=detected_category, auto_detect_category=auto_detect)
+        
+        # If we found products, return them
+        if products:
+            # Determine the actual category from results for response message
+            result_category = None
+            if products:
+                # Get the most common category from results
+                categories = [p.get('category', '').lower() for p in products if p.get('category')]
+                if categories:
+                    from collections import Counter
+                    result_category = Counter(categories).most_common(1)[0][0]
+            
+            # Generate appropriate response message
+            if products[0]['similarity_score'] > 0.7:
+                if result_category:
+                    response = f"Found an exact {result_category} match!"
+                else:
+                    response = "Found an exact match!"
+            else:
+                if result_category:
+                    response = f"Found similar {result_category}s:"
+                else:
+                    response = "Found similar products:"
+            
+            # Log the found products
+            logger.info(f"Found {len(products)} similar products. Top similarity score: {products[0]['similarity_score']}. Category: {result_category}")
+            
+            # Ensure each product has image_url field
+            for product in products:
+                if 'image_path' in product and not 'image_url' in product:
+                    product['image_url'] = product['image_path']
+                # Check if image_url is a filename that exists in the images folder
+                if 'image_url' in product and not product['image_url'].startswith(('http', 'static/', 'images/')):
+                    image_filename = product['image_url']
+                    if os.path.exists(os.path.join('images', image_filename)):
+                        product['image_url'] = f'images/{image_filename}'
+            
+            # Update the last detected category
+            if auto_detect and result_category:
+                bot.last_detected_category = result_category
+            
+            return {
+                "response": response,
+                "products": products,
+                "query": query,
+                "detected_category": result_category,
+                "image_path": f"static/images/uploaded/{filename}"
+            }
+        else:
+            # If no products found, try to rebuild the index
+            logger.warning("No products found. Attempting to rebuild image index...")
+            
+            # Get all products from database
+            if products_collection is not None:
+                all_products = list(products_collection.find({}))
+                
+                # If we have products but no matches, rebuild the index
+                if all_products:
+                    for product in all_products:
+                        product['_id'] = str(product['_id'])
+                        bot.add_product_to_index(product)
+                    
+                    # Try search again after rebuilding with auto-detection
+                    products = bot.search_products_by_image(image, k=5, category=detected_category, auto_detect_category=auto_detect)
+                    
+                    if products:
+                        logger.info(f"Found {len(products)} products after rebuilding index")
+                        
+                        # Determine the actual category from results
+                        result_category = None
+                        if products:
+                            categories = [p.get('category', '').lower() for p in products if p.get('category')]
+                            if categories:
+                                from collections import Counter
+                                result_category = Counter(categories).most_common(1)[0][0]
+                        
+                        # Ensure each product has image_url field
+                        for product in products:
+                            if 'image_path' in product and not 'image_url' in product:
+                                product['image_url'] = product['image_path']
+                            # Check if image_url is a filename that exists in the images folder
+                            if 'image_url' in product and not product['image_url'].startswith(('http', 'static/', 'images/')):
+                                image_filename = product['image_url']
+                                if os.path.exists(os.path.join('images', image_filename)):
+                                    product['image_url'] = f'images/{image_filename}'
+                        
+                        if result_category:
+                            response = f"After updating our catalog, I found these similar {result_category}s:"
+                        else:
+                            response = "After updating our catalog, I found these similar products:"
+                        
+                        # Update the last detected category
+                        if auto_detect and result_category:
+                            bot.last_detected_category = result_category
+                        
+                        return {
+                            "response": response,
+                            "products": products,
+                            "query": query,
+                            "detected_category": result_category,
+                            "image_path": f"static/images/uploaded/{filename}"
+                        }
+            
+            # If still no products, return a helpful message
+            if detected_category:
+                response = f"I couldn't find similar {detected_category}s for this image. Would you like to browse our {detected_category} collection?"
+            else:
+                response = "I couldn't find similar products for this image. Would you like to browse our featured items?"
+            
+            return {
+                "response": response,
+                "products": [],
+                "query": query,
+                "image_path": f"static/images/uploaded/{filename}"
+            }
+            
+    except Exception as e:
+        logger.error(f"Error in upload endpoint: {e}")
+        raise HTTPException(status_code=500, detail="Error processing image")
+
+@app.post("/add_product")
+async def add_product(product: Product):
+    """Add a new product to the database and indexes"""
+    try:
+        if products_collection is None:
+            raise HTTPException(status_code=500, detail="Database not available")
+            
+        # Insert product into MongoDB
+        product_data = product.dict()
+        product_data['created_at'] = datetime.now()
+        
+        result = products_collection.insert_one(product_data)
+        product_data['_id'] = result.inserted_id
+        
+        # Add to FAISS indexes
+        bot.add_product_to_index(product_data)
+        
+        return {
+            "message": "Product added successfully",
+            "product_id": str(result.inserted_id)
+        }
+    except Exception as e:
+        logger.error(f"Error adding product: {e}")
+        raise HTTPException(status_code=500, detail="Error adding product")
+
+@app.get("/products")
+async def get_products(limit: int = 20):
+    """Get all products from database"""
+    try:
+        if products_collection is None:
+            return {"products": []}
+            
+        products = list(products_collection.find({}).limit(limit))
+        for product in products:
+            product['_id'] = str(product['_id'])
+        return {"products": products}
+    except Exception as e:
+        logger.error(f"Error getting products: {e}")
+        raise HTTPException(status_code=500, detail="Error retrieving products")
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {
+        "status": "healthy",
+        "timestamp": datetime.now(),
+        "indexes_loaded": {
+            "text_index": text_index is not None,
+            "image_index": image_index is not None,
+            "products_count": len(product_ids)
+        }
+    }
+
+@app.delete("/reset_indexes")
+async def reset_indexes():
+    """Reset FAISS indexes (for development/testing)"""
+    global text_index, image_index, product_ids
+    
+    try:
+        text_index = None
+        image_index = None
+        product_ids = []
+        
+        # Remove index files
+        for file in ["text_index.faiss", "image_index.faiss", "product_ids.pkl"]:
+            if os.path.exists(file):
+                os.remove(file)
+        
+        return {"message": "Indexes reset successfully"}
+    except Exception as e:
+        logger.error(f"Error resetting indexes: {e}")
+        raise HTTPException(status_code=500, detail="Error resetting indexes")
+
+@app.post("/rebuild_indexes")
+async def rebuild_indexes():
+    """Rebuild FAISS indexes from database products"""
+    global text_index, image_index, product_ids
+    
+    try:
+        # Reset indexes
+        text_index = faiss.IndexFlatIP(384)  # all-MiniLM-L6-v2 dimension
+        image_index = faiss.IndexFlatIP(512)  # CLIP ViT-B/32 dimension
+        product_ids = []
+        
+        # Get all products from database
+        if products_collection is None:
+            raise HTTPException(status_code=500, detail="Database not available")
+            
+        all_products = list(products_collection.find({}))
+        logger.info(f"Found {len(all_products)} products in database. Rebuilding indexes...")
+        
+        # Add each product to the index
+        for product in all_products:
+            product['_id'] = str(product['_id'])
+            bot.add_product_to_index(product)
+        
+        # Save indexes
+        bot.save_indexes()
+        
+        return {
+            "message": f"Indexes rebuilt successfully with {len(product_ids)} products",
+            "products_indexed": len(product_ids)
+        }
+    except Exception as e:
+        logger.error(f"Error rebuilding indexes: {e}")
+        raise HTTPException(status_code=500, detail="Error rebuilding indexes")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)
